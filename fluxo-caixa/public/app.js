@@ -394,9 +394,9 @@ function dayHTML(d, ccOpts, today, dimMes, dimAntes) {
           <input class="qa-valor" type="number" step="0.01" placeholder="valor" title="Valor (sinal automático) · Enter p/ salvar">
         </div>
       </div>
-      <div class="dfoot"><div class="tt-wrap" onclick="toggleDayIO(this)" title="Clique: quanto entrou e saiu no dia">
+      <div class="dfoot"><div class="tt-wrap" onclick="toggleDayIO(this)" title="↑ entrou (receitas) · ↓ saiu (despesas) no dia · clique p/ ocultar">
           <div class="tt">Total dia</div><div class="tv ${d.total < 0 ? 'money neg' : 'money pos'}">${BRL(d.total)}</div>
-          ${(() => { const io = d.lancamentos.reduce((a, l) => { if (l.origem === 'reembolso' || l.ghost) return a; if (l.valor >= 0) a.e += l.valor; else a.s += l.valor; return a; }, { e: 0, s: 0 }); return `<div class="dio" hidden>↑ <b class="money pos">${BRL(io.e)}</b> · ↓ <b class="money neg">${BRL(Math.abs(io.s))}</b></div>`; })()}</div>
+          ${(() => { const io = d.lancamentos.reduce((a, l) => { if (l.origem === 'reembolso' || l.ghost) return a; if (l.valor >= 0) a.e += l.valor; else a.s += l.valor; return a; }, { e: 0, s: 0 }); return `<div class="dio"><div>↑ <b class="money pos">${BRL(io.e)}</b></div><div>↓ <b class="money neg">${BRL(Math.abs(io.s))}</b></div></div>`; })()}</div>
         <div style="text-align:right"><div class="cx">Caixa proj.</div><div class="cxv ${d.caixa_projetado < 0 ? 'money neg' : 'money pos'}">${BRL(d.caixa_projetado)}</div>
           ${Math.abs(d.caixa_realizado - d.caixa_projetado) > 0.005 ? `<div class="cxr ${d.caixa_realizado < 0 ? 'money neg' : 'money pos'}">real ${BRL(d.caixa_realizado)}</div>` : ''}</div></div>
     </section>`;
