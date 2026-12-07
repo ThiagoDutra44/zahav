@@ -35,13 +35,12 @@ const lq = (url) => url;           // calendário é unificado (empresa + dutra 
 const VIEWS = { semana: { semanas: 1 }, '2sem': { semanas: 2 }, '4sem': { semanas: 4 }, mes: {} };
 const MESNOME = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
 const sel = new Set();              // ids selecionados p/ reagendar
-// ghost persistido no navegador (localStorage): sustenta entre telas/reloads até você limpar ou enviar
-const GHOST_KEY = 'zghost';
-const _g0 = (() => { try { return JSON.parse(localStorage.getItem(GHOST_KEY) || '[]'); } catch { return []; } })();
-// formato antigo = array de ids; novo = { i:[ids avulsos], r:[chaves "recorrencia_id|data"] }
-const ghost = new Set(Array.isArray(_g0) ? _g0 : (_g0.i || []));   // ids de lançamentos avulsos
-const ghostR = new Set(Array.isArray(_g0) ? [] : (_g0.r || []));   // recorrentes por chave estável
-const saveGhost = () => { try { localStorage.setItem(GHOST_KEY, JSON.stringify({ i: [...ghost], r: [...ghostR] })); } catch {} };
+// ghost agora é PERSISTIDO NO BANCO (por livro): sobrevive a reload, outro navegador/PC e limpeza de cache.
+// O front só espelha — os Sets são reconstruídos a cada carga pela resposta do /api/periodo
+// (ghost_ids / ghost_keys). Ligar/desligar chama o servidor (POST /api/ghost/toggle).
+let ghost = new Set();              // ids de lançamentos avulsos fantasmados
+let ghostR = new Set();             // recorrentes por chave estável "recorrencia_id|data"
+const saveGhost = () => {};         // compat: persistência agora é no servidor (no-op)
 // helpers: achar lançamento no período, chave de recorrência, e se está fantasmado
 const lancById = (id) => { if (!periodo) return null; for (const w of periodo.semanas) for (const d of w.dias) for (const l of d.lancamentos) if (l.id === id) return l; return null; };
 const recKey = (l) => (l && l.recorrencia_id ? l.recorrencia_id + '|' + l.data : null);
@@ -196,16 +195,10 @@ async function render(focusDay) {
   const p = periodoParams();
   let url = `api/periodo?start=${p.start}&semanas=${p.semanas}`;
   if (p.de && p.ate) url += `&de=${p.de}&ate=${p.ate}`;
-  if (ghost.size) url += `&ghost=${[...ghost].join(',')}`;
-  if (ghostR.size) url += `&ghostr=${encodeURIComponent([...ghostR].join(','))}`;
   periodo = await api(lq(url));
-  // poda fantasmas órfãos (ex.: [R] regerado mudou de id) para o ghost não travar
-  if (ghost.size && Array.isArray(periodo.ghost_vivos)) {
-    const vivos = new Set(periodo.ghost_vivos);
-    let mudou = false;
-    for (const id of [...ghost]) if (!vivos.has(id)) { ghost.delete(id); mudou = true; }
-    if (mudou) saveGhost();
-  }
+  // ghost agora vem do BANCO: espelha os Sets a partir da resposta (fonte única da verdade).
+  ghost = new Set(periodo.ghost_ids || []);
+  ghostR = new Set(periodo.ghost_keys || []);
   periodo.dimMes = p.dimMes;
   periodo.dimAntes = p.dimAntes || null;
   sel.clear(); updateMoverBtn();
@@ -235,9 +228,8 @@ async function render(focusDay) {
 async function renderCards() {
   const mes = refDate.slice(0, 7);
   const pp = periodoParams();
-  let prioUrl = pp.de && pp.ate ? `api/prioridades?de=${pp.de}&ate=${pp.ate}` : `api/prioridades?start=${pp.start}&semanas=${pp.semanas}`;
-  if (ghost.size) prioUrl += `&ghost=${[...ghost].join(',')}`;
-  if (ghostR.size) prioUrl += `&ghostr=${encodeURIComponent([...ghostR].join(','))}`;
+  // ghost vem do banco no servidor; não precisa mais mandar por query.
+  const prioUrl = pp.de && pp.ate ? `api/prioridades?de=${pp.de}&ate=${pp.ate}` : `api/prioridades?start=${pp.start}&semanas=${pp.semanas}`;
   const [dutra, prio, caixa] = await Promise.all([
     api('api/dutra?mes=' + mes), api(prioUrl), api('api/caixa'),
   ]);
@@ -547,16 +539,20 @@ function setGhostMode(on) {
   const g = $('#grid'); if (g) g.classList.toggle('ghost-mode', on);
   renderGhostBar();
 }
-function toggleGhost(id) {
-  const l = lancById(id), k = recKey(l);
-  if (k) { if (ghostR.has(k)) ghostR.delete(k); else ghostR.add(k); }   // recorrente: chave estável (sobrevive à regeneração)
-  else { if (ghost.has(id)) ghost.delete(id); else ghost.add(id); }      // avulso: por id
-  saveGhost();
-  render();  // re-render: backend recalcula tudo sem os fantasmas
+async function toggleGhost(id) {
+  // grava no BANCO (servidor decide avulso x recorrente pela chave estável) e recarrega
+  try {
+    await api(lq('api/ghost/toggle'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+  } catch (e) { alert('Não consegui salvar o ghost: ' + (e.message || e)); return; }
+  render();  // re-render: backend recalcula tudo sem os fantasmas (e espelha as marcas do banco)
 }
 // fantasmar/desfantasmar direto do modal do lançamento (fecha o modal)
 window.toggleGhostModal = (id) => { toggleGhost(id); closeModal(); };
-window.limparGhost = () => { ghost.clear(); ghostR.clear(); saveGhost(); render(); };
+window.limparGhost = async () => {
+  try { await api(lq('api/ghost/limpar'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) }); }
+  catch (e) { alert('Erro ao limpar: ' + (e.message || e)); return; }
+  render();
+};
 // abre a AGENDA do envio em lote: cada lançamento fantasmado com o SEU nome e a SUA data (um a um)
 window.enviarGhostPendencias = () => { if (ghost.size || ghostR.size) modalGhostPendencias(); };
 
@@ -665,7 +661,8 @@ async function enviarGpAgenda() {
   try {
     const r = await api(lq('api/lancamentos/mover-pendencia-lote'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ itens: lista }) });
     if (r && r.erro) { alert('Erro: ' + r.erro); $('#gp_ok').disabled = false; return; }
-    ghost.clear(); ghostR.clear(); saveGhost(); GP = null; closeModal(); render();
+    try { await api(lq('api/ghost/limpar'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) }); } catch {}  // enviados saíram do ghost
+    ghost.clear(); ghostR.clear(); GP = null; closeModal(); render();
   } catch (e) { alert('Erro: ' + e.message); $('#gp_ok').disabled = false; }
 }
 window.modalGhostPendencias = modalGhostPendencias;

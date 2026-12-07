@@ -38,6 +38,16 @@ db.exec(`CREATE TABLE IF NOT EXISTS series (
 if (!db.prepare('PRAGMA table_info(lancamentos)').all().some((c) => c.name === 'serie_id')) {
   try { db.exec('ALTER TABLE lancamentos ADD COLUMN serie_id INTEGER'); } catch (e) { /* já existe */ }
 }
+// GHOST persistente (bancada de simulação): antes vivia só no navegador (localStorage) e "voltava" ao
+// trocar de navegador/PC ou limpar cache. Agora fica no banco, por livro, com chave estável:
+//   tipo='id'  -> lançamento avulso (chave = id)
+//   tipo='rec' -> recorrente (chave = "recorrencia_id|data"), que sobrevive à regeneração do [R].
+db.exec(`CREATE TABLE IF NOT EXISTS ghost_marcas (
+  livro TEXT NOT NULL,
+  tipo  TEXT NOT NULL,            -- 'id' (avulso) | 'rec' (recorrente)
+  chave TEXT NOT NULL,            -- id do lançamento  |  "recorrencia_id|data"
+  PRIMARY KEY (livro, tipo, chave)
+);`);
 // INTEGRAÇÃO NOTION (experimento): tabela ISOLADA. A Márcia registra no Notion; o job insere aqui como
 // 'pendente'; ao aprovar, cria um lançamento NORMAL em lancamentos. Não altera lancamentos nem as somas.
 db.exec(`CREATE TABLE IF NOT EXISTS notion_entrada (
@@ -93,6 +103,13 @@ const livroFiltro = (req) => (req.query.livro && req.query.livro !== 'all' ? req
 const livroAlvo = (req) => ((req.body && req.body.livro) || req.query.livro || 'empresa');
 // compat
 const livroDe = (req) => livroFiltro(req) || 'empresa';
+
+// Lê as marcas de GHOST persistidas no banco p/ um livro -> {ids avulsos, keys "recorrencia_id|data"}.
+function ghostParams(livro) {
+  const ids = db.prepare("SELECT chave FROM ghost_marcas WHERE livro=? AND tipo='id'").all(livro).map((r) => Number(r.chave)).filter(Boolean);
+  const keys = db.prepare("SELECT chave FROM ghost_marcas WHERE livro=? AND tipo='rec'").all(livro).map((r) => r.chave);
+  return { ids, keys };
+}
 
 // Âncora de caixa por livro: saldo real contado numa data (tabela livros).
 function ancora(livro = 'empresa') {
@@ -197,10 +214,9 @@ app.get('/api/periodo', (req, res) => {
   // mas continuam na lista dos dias (marcados) para aparecerem apagados. O caixa é a soma acumulada base +
   // (≤ data); tirar um ghost = subtrair o acumulado dele até a data. Ghosts são itens visíveis da janela,
   // sempre ≥ âncora, então o baseline não muda.
-  const ghostIds = String(req.query.ghost || '').split(',').map(Number).filter(Boolean);
-  // ghostr = chaves estáveis de recorrentes "recorrencia_id|data" — sobrevivem à regeneração do [R]
-  // (quando o recorrente se regenera o id muda, mas recorrencia_id+data continua o mesmo).
-  const ghostRKeys = String(req.query.ghostr || '').split(',').map((s) => s.trim()).filter(Boolean);
+  // marcas de ghost agora vêm do BANCO (persistente p/ sempre, qualquer navegador/PC), não da query/localStorage.
+  // chaves estáveis de recorrentes "recorrencia_id|data" sobrevivem à regeneração do [R].
+  const { ids: ghostIds, keys: ghostRKeys } = ghostParams(livro);
   // resolve as linhas fantasmadas por id OU por (recorrencia_id, data)
   let ghostRows = [];
   if (ghostIds.length || ghostRKeys.length) {
@@ -296,6 +312,8 @@ app.get('/api/periodo', (req, res) => {
     ghost_consol: +ghostConsol.toFixed(2),                        // consolidado dos "fantasmados" (fora de tudo)
     ghost_n: ghostRows.length,
     ghost_vivos: ghostVivos,                                      // ids que ainda existem (p/ podar órfãos no front)
+    ghost_ids: ghostIds,                                          // marcas avulsas no banco (front reconstrói o Set)
+    ghost_keys: ghostRKeys,                                       // marcas recorrentes "recorrencia_id|data" no banco
     caixa_inicial: projCaixa(addDays(janDe, -1)),                 // caixa antes do início da janela (projeção do caixa real)
     receitas, despesas,
     caixa_fim: projCaixa(janAte),
@@ -506,6 +524,7 @@ app.delete('/api/recorrencias/:id', (req, res) => {
   if (cur) {
     db.prepare("DELETE FROM lancamentos WHERE livro=? AND nome=? AND data>=? AND tipo!='real' AND origem='recorrente'").run(cur.livro || 'empresa', `[R] ${cur.descricao}`, hojeISO());
     db.prepare('DELETE FROM recorrencias WHERE id=?').run(cur.id);
+    db.prepare("DELETE FROM ghost_marcas WHERE tipo='rec' AND chave LIKE ?").run(cur.id + '|%'); // tira marcas órfãs
   }
   res.json({ ok: true });
 });
@@ -775,7 +794,31 @@ app.put('/api/lancamentos/:id', (req, res) => {
 
 app.delete('/api/lancamentos/:id', (req, res) => {
   db.prepare('DELETE FROM lancamentos WHERE id=?').run(req.params.id);
+  db.prepare("DELETE FROM ghost_marcas WHERE tipo='id' AND chave=?").run(String(req.params.id)); // tira marca órfã
   res.json({ ok: true });
+});
+
+// ---------- GHOST persistente (liga/desliga o "fantasma" de um lançamento, salvo no banco) ----------
+app.post('/api/ghost/toggle', (req, res) => {
+  const id = Number(req.body?.id);
+  if (!id) return res.status(400).json({ erro: 'id obrigatório' });
+  const l = db.prepare('SELECT id, data, recorrencia_id, livro FROM lancamentos WHERE id=?').get(id);
+  if (!l) return res.status(404).json({ erro: 'lançamento não encontrado' });
+  const livro = l.livro || 'empresa';   // marca no livro do próprio lançamento (casa com o /api/periodo)
+  // recorrente -> chave estável (sobrevive à regeneração do [R]); avulso -> id
+  const tipo = l.recorrencia_id ? 'rec' : 'id';
+  const chave = l.recorrencia_id ? `${l.recorrencia_id}|${l.data}` : String(l.id);
+  const existe = db.prepare('SELECT 1 FROM ghost_marcas WHERE livro=? AND tipo=? AND chave=?').get(livro, tipo, chave);
+  let ghosted;
+  if (existe) { db.prepare('DELETE FROM ghost_marcas WHERE livro=? AND tipo=? AND chave=?').run(livro, tipo, chave); ghosted = false; }
+  else { db.prepare('INSERT OR IGNORE INTO ghost_marcas (livro,tipo,chave) VALUES (?,?,?)').run(livro, tipo, chave); ghosted = true; }
+  res.json({ ok: true, ghosted, tipo, chave });
+});
+
+// limpa TODAS as marcas de ghost (usado pelo "limpar" e após enviar p/ pendências — igual ao antigo clear total)
+app.post('/api/ghost/limpar', (req, res) => {
+  const n = db.prepare('DELETE FROM ghost_marcas').run().changes;
+  res.json({ ok: true, limpas: n });
 });
 
 // exclusão EM LOTE (vários lançamentos selecionados de uma vez)
@@ -785,7 +828,7 @@ app.post('/api/lancamentos/excluir-lote', (req, res) => {
   const ph = ids.map(() => '?').join(',');
   let n = 0;
   db.exec('BEGIN');
-  try { n = db.prepare(`DELETE FROM lancamentos WHERE id IN (${ph})`).run(...ids).changes; db.exec('COMMIT'); }
+  try { n = db.prepare(`DELETE FROM lancamentos WHERE id IN (${ph})`).run(...ids).changes; db.prepare(`DELETE FROM ghost_marcas WHERE tipo='id' AND chave IN (${ph})`).run(...ids.map(String)); db.exec('COMMIT'); }
   catch (e) { db.exec('ROLLBACK'); return res.status(500).json({ erro: e.message }); }
   res.json({ ok: true, excluidos: n });
 });
@@ -1023,10 +1066,8 @@ app.post('/api/lancamentos/desdobrar', (req, res) => {
 // ---------- PRIORIDADE (P1/P2 — substitui soma por cor) ----------
 app.get('/api/prioridades', (req, res) => {
   const livro = livroDe(req);
-  // ghost: fora do P1/P2 também (ids numéricos → seguro inline)
-  const ghostIds = String(req.query.ghost || '').split(',').map(Number).filter(Boolean);
-  // ghostr (recorrencia_id|data) resolvido p/ ids atuais — mesmo critério do /api/periodo
-  const ghostRKeys = String(req.query.ghostr || '').split(',').map((s) => s.trim()).filter(Boolean);
+  // ghost: fora do P1/P2 também — marcas vindas do BANCO (mesmo critério do /api/periodo)
+  const { ids: ghostIds, keys: ghostRKeys } = ghostParams(livro);
   const allGhostIds = [...ghostIds];
   for (const k of ghostRKeys) { const [rid, dt] = k.split('|'); if (rid && dt) { for (const r of db.prepare('SELECT id FROM lancamentos WHERE recorrencia_id=? AND data=?').all(Number(rid), dt)) allGhostIds.push(r.id); } }
   // pendências (mapa) e ajuste NÃO são P1/P2: são orçamento paralelo/neutro. Sem isso o P1 do mês
