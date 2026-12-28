@@ -20,16 +20,33 @@ const parseMoneyStr = (s) => {
   t = t.includes(',') ? t.replace(/\./g, '').replace(',', '.') : t.replace(/\./g, '');
   const n = Number(t); return isNaN(n) ? 0 : n;
 };
-const state = { meta: null, ano: new Date().getFullYear(), tab: 'funil', segmento: 'venda', soQuentes: true };
+const ANO_KEY = 'vendas.ano';   // sessionStorage: o ano escolhido permanece ao navegar (abas, segmento, módulo)
+const anoInicial = () => { const a = +(sessionStorage.getItem(ANO_KEY) || 0); return a || new Date().getFullYear(); };
+const state = { meta: null, ano: anoInicial(), tab: 'funil', segmento: 'venda', soQuentes: true };
 const sq = () => 'segmento=' + state.segmento; // sufixo de query p/ separar venda x locacao
 
-// (re)carrega listas de apoio do segmento atual e reconstrói o seletor de ano
+// chave de ano: 2026 | 2027 fixos. Qualquer outro ano que já tenha registro também vira botão
+// (p/ nenhum dado ficar inacessível) — hoje isso não acontece, então a chave mostra só os dois.
+const ANOS_CHAVE = [2026, 2027];
+const anosChave = () => [...new Set([...ANOS_CHAVE, ...((state.meta && state.meta.anos) || [])])].sort((a, b) => a - b);
+// (re)carrega listas de apoio do segmento atual e repinta a chave de ano
 async function carregarMeta() {
   state.meta = await api('api/meta?' + sq());
-  const sel = $('#anoSel');
-  const anos = [...new Set([...(state.meta.anos || []), state.ano, state.ano + 1])].sort((a, b) => b - a);
-  state.ano = anos.includes(state.ano) ? state.ano : anos[0];
-  sel.innerHTML = anos.map((a) => `<option ${a === state.ano ? 'selected' : ''}>${a}</option>`).join('');
+  const anos = anosChave();
+  if (!anos.includes(state.ano)) { const hoje = new Date().getFullYear(); state.ano = anos.includes(hoje) ? hoje : anos[anos.length - 1]; }
+  pintarChaveAno();
+}
+function pintarChaveAno() {
+  const sw = $('#anoSw'); if (!sw) return;
+  sw.innerHTML = anosChave().map((a) => `<button type="button" data-ano="${a}" class="${a === state.ano ? 'active' : ''}" title="Ver ${a}">${a}</button>`).join('');
+  $$('button', sw).forEach((b) => b.onclick = () => setAno(+b.dataset.ano));
+}
+function setAno(ano) {
+  if (!ano || ano === state.ano) return;
+  state.ano = ano;
+  sessionStorage.setItem(ANO_KEY, String(ano));
+  $$('#anoSw button').forEach((b) => b.classList.toggle('active', +b.dataset.ano === ano));
+  render();
 }
 function atualizarTitulo() {
   const loc = state.segmento === 'locacao';
@@ -41,7 +58,6 @@ function atualizarTitulo() {
 
 async function boot() {
   await carregarMeta();
-  $('#anoSel').onchange = (e) => { state.ano = +e.target.value; render(); };
 
   $$('#segsw button').forEach((b) => b.onclick = async () => {
     if (state.segmento === b.dataset.seg) return;
@@ -110,6 +126,8 @@ function relabelLoc(root) {
 
 async function render() {
   $('#anoTitulo').textContent = state.ano;
+  { const sm = $('#subMigrado'); if (sm) sm.hidden = state.ano !== 2026; }
+  fecharVgvPop();
   atualizarFatAno();
   if (state.tab === 'dashboard') await renderDashboard();
   else if (state.tab === 'funil') await renderFunil();
@@ -297,18 +315,35 @@ const cellMoney = (field, val) => `<input class="cell-inp money" data-field="${f
 let vendasFunil = [];   // última lista carregada (p/ repintar o card sem re-renderizar a tabela)
 // REAL = o que já conta no caixa, ou seja, bolinha acesa: vendida/recebida (verde) ou quente marcada (vermelha)
 const contaNoCaixa = (v) => v.recebido || v.status === 'ASSINADA' || (v.mapa_calor === 'QUENTE' && v.prever_caixa);
+// ---- classificação ÚNICA do mês (usada pelo card Pipeline E pelo VGV amarelo da linha do mês) ----
+// 4 grupos mutuamente exclusivos — cada venda cai em exatamente um:
+// a = assinada/recebida (firme)            · b = bola vermelha 🔴 (prever_caixa, não assinada)
+// c = bola azul 🔵 (prever_fat, sem vermelha) · d = sem marca (nenhuma bolinha)
+const ehFirme = (v) => !!(v.recebido || v.status === 'ASSINADA');
+function classificarMes(doMes) {
+  const a = doMes.filter(ehFirme);
+  const b = doMes.filter((v) => !ehFirme(v) && v.prever_caixa);
+  const c = doMes.filter((v) => !ehFirme(v) && !v.prever_caixa && v.prever_fat);
+  const d = doMes.filter((v) => !ehFirme(v) && !v.prever_caixa && !v.prever_fat);
+  return { a, b, c, d };
+}
+// vendas do mês que entram na classificação (mesmo recorte do Pipeline: fora os status perdidos)
+const vendasDoMes = (mes) => { const perdidos = (state.meta && state.meta.perdidos) || []; return vendasFunil.filter((v) => !perdidos.includes(v.status) && v.mes === mes); };
+const somaVgv = (arr) => arr.reduce((s, v) => s + (Number(v.vgv) || 0), 0);
+// resumo de VGV do mês: o valor AMARELO da linha do mês = assinadas (a) + bolas vermelhas (b)
+function vgvMesResumo(mes) {
+  const doMes = vendasDoMes(mes);
+  const g = classificarMes(doMes);
+  const vgvA = somaVgv(g.a), vgvB = somaVgv(g.b), vgvC = somaVgv(g.c), vgvD = somaVgv(g.d);
+  return { ...g, doMes, vgvA, vgvB, vgvC, vgvD, amarelo: vgvA + vgvB, total: somaVgv(doMes) };
+}
 function pipeInner(mesAlvo = new Date().getMonth() + 1) {
-  const perdidos = (state.meta && state.meta.perdidos) || [];
   const nomeMes = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'][mesAlvo - 1];
-  const doMes = vendasFunil.filter((v) => !perdidos.includes(v.status) && v.mes === mesAlvo);
-  // 4 grupos por faturamento (mutuamente exclusivos):
+  const doMes = vendasDoMes(mesAlvo);
+  // 4 grupos por faturamento (mutuamente exclusivos) — ver classificarMes():
   // a = já assinado/recebido (Faturado) · b = por assinar (🔴 prever_caixa) ·
   // c = com chances (🔵 previsão) · d = dúvida (sem bolinha marcada)
-  const firme = (v) => v.recebido || v.status === 'ASSINADA';
-  const a = doMes.filter(firme);
-  const b = doMes.filter((v) => !firme(v) && v.prever_caixa);
-  const c = doMes.filter((v) => !firme(v) && !v.prever_caixa && v.prever_fat);
-  const dv = doMes.filter((v) => !firme(v) && !v.prever_caixa && !v.prever_fat);
+  const { a, b, c, d: dv } = classificarMes(doMes);
   const fat = (arr) => arr.reduce((s, v) => s + (v.faturamento || 0), 0);
   const Fa = fat(a), Fb = fat(b), Fc = fat(c), Fd = fat(dv);
   const linha = (cls, rot, qt, val) => `<div class="pln ${cls}"><span>${rot} <span class="qt">(${qt})</span></span><b>${fmt(val)}</b></div>`;
@@ -327,7 +362,91 @@ function pipeInner(mesAlvo = new Date().getMonth() + 1) {
     ${linha('tot gi', 'Geral', doMes.length, Fa + Fb + Fc + Fd)}`;
 }
 // repinta só o card (a bolinha/status/VGV mudam o "real" e os números ficariam velhos na tela)
-function repintarPipe() { const def = new Date().getMonth() + 1; $$('.pipebox').forEach((b) => { b.innerHTML = pipeInner(+b.dataset.mes || def); }); }
+function repintarPipe() {
+  const def = new Date().getMonth() + 1;
+  $$('.pipebox').forEach((b) => { b.innerHTML = pipeInner(+b.dataset.mes || def); });
+  repintarVgvMes();
+}
+// repinta o VGV amarelo de cada linha de mês (status/bolinha/VGV mudam o valor) e o quadro aberto, se houver
+function repintarVgvMes() {
+  $$('#view tbody tr.mesrow [data-mestot]').forEach((el) => { el.textContent = fmtMM(vgvMesResumo(+el.closest('tr').dataset.mes).amarelo); });
+  if (vgvPopBtn) { const pop = $('#vgvpop'); pop.innerHTML = vgvPopHtml(+vgvPopBtn.dataset.mes); relabelLoc(pop); }
+}
+
+// ---- quadro flutuante do VGV do mês (ícone "i" ao lado do valor amarelo) ----
+// Um único elemento no <body> com position:fixed: nunca é cortado pelo overflow da tabela.
+let vgvPopBtn = null;      // botão (mês) que está com o quadro aberto
+let vgvPopFixo = false;    // aberto por clique (fica até clicar fora); por hover fecha ao tirar o mouse
+let vgvPopTimer = 0;
+function vgvPopEl() {
+  let pop = $('#vgvpop');
+  if (pop) return pop;
+  pop = document.createElement('div'); pop.id = 'vgvpop'; pop.className = 'vgvpop hidden'; pop.setAttribute('role', 'dialog');
+  document.body.appendChild(pop);
+  pop.addEventListener('mouseenter', () => clearTimeout(vgvPopTimer));
+  pop.addEventListener('mouseleave', () => { if (!vgvPopFixo) agendarFecharVgvPop(); });
+  // clique fora fecha (captura: funciona mesmo quando o alvo para a propagação)
+  document.addEventListener('pointerdown', (e) => { if (vgvPopBtn && !pop.contains(e.target) && !e.target.closest('.vgvinfo')) fecharVgvPop(); }, true);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') fecharVgvPop(); });
+  // a tabela rola por dentro do painel: acompanha o ícone (ou some se ele saiu da tela)
+  document.addEventListener('scroll', () => { if (vgvPopBtn) posicionarVgvPop(); }, true);
+  window.addEventListener('resize', () => { if (vgvPopBtn) posicionarVgvPop(); });
+  return pop;
+}
+function vgvPopHtml(mes) {
+  const r = vgvMesResumo(mes);
+  const row = (cls, lbl, qtd, val, dot = true) => `<div class="vp-row ${cls}"><span class="vp-dot"${dot ? '' : ' style="visibility:hidden"'}></span><span class="vp-l">${lbl}</span><span class="vp-q">${qtd}</span><b>${fmt(val)}</b></div>`;
+  return `<div class="vp-tt">VGV · ${MESES[mes - 1]} ${state.ano}</div>
+    ${row('ass', 'Assinadas', r.a.length, r.vgvA)}
+    ${row('red', 'Bolas vermelhas', r.b.length, r.vgvB)}
+    ${row('blue', 'Bolas azuis', r.c.length, r.vgvC)}
+    ${row('sem', 'Sem marca', r.d.length, r.vgvD)}
+    <div class="vp-sep"></div>
+    ${row('tot', 'Total geral', r.doMes.length, r.total, false)}
+    <div class="vp-sep"></div>
+    ${row('amar', 'VGV do mês', r.a.length + r.b.length, r.amarelo, false)}
+    <div class="vp-hint"><b>VGV do mês = Assinadas + Bolas vermelhas.</b> Cada venda conta uma única vez: se está ASSINADA entra só em "Assinadas", seja qual for a bola. Mesma classificação do quadro Pipeline.</div>`;
+}
+function posicionarVgvPop() {
+  const pop = $('#vgvpop'), btn = vgvPopBtn; if (!pop || !btn) return;
+  const r = btn.getBoundingClientRect();
+  if (r.bottom < 0 || r.top > innerHeight) return fecharVgvPop();   // ícone saiu da tela ao rolar
+  const pw = pop.offsetWidth, ph = pop.offsetHeight, M = 8;
+  let left = r.right + M, top = r.top - M;
+  if (left + pw > innerWidth - M) {               // sem espaço à direita: abaixo do ícone (celular) ou à esquerda
+    left = Math.min(Math.max(M, r.left - M), innerWidth - pw - M); top = r.bottom + M;
+    if (top + ph > innerHeight - M) top = r.top - ph - M;
+  }
+  if (top + ph > innerHeight - M) top = Math.max(M, innerHeight - ph - M);
+  if (top < M) top = M;
+  pop.style.left = left + 'px'; pop.style.top = top + 'px';
+}
+function abrirVgvPop(btn, fixo) {
+  clearTimeout(vgvPopTimer);
+  const pop = vgvPopEl();
+  if (vgvPopBtn && vgvPopBtn !== btn) vgvPopBtn.classList.remove('open');
+  vgvPopBtn = btn; vgvPopFixo = !!fixo || (vgvPopFixo && vgvPopBtn === btn);
+  btn.classList.add('open');
+  pop.innerHTML = vgvPopHtml(+btn.dataset.mes); relabelLoc(pop);
+  pop.classList.remove('hidden');
+  posicionarVgvPop();
+}
+function fecharVgvPop() {
+  clearTimeout(vgvPopTimer);
+  const pop = $('#vgvpop'); if (pop) pop.classList.add('hidden');
+  if (vgvPopBtn) vgvPopBtn.classList.remove('open');
+  vgvPopBtn = null; vgvPopFixo = false;
+}
+function agendarFecharVgvPop() { clearTimeout(vgvPopTimer); vgvPopTimer = setTimeout(() => { if (!vgvPopFixo) fecharVgvPop(); }, 160); }
+function ligarVgvInfo(btn) {
+  btn.addEventListener('mouseenter', () => { if (!vgvPopFixo || vgvPopBtn !== btn) abrirVgvPop(btn, false); });
+  btn.addEventListener('mouseleave', () => { if (!vgvPopFixo) agendarFecharVgvPop(); });
+  btn.addEventListener('click', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (vgvPopBtn === btn && vgvPopFixo) return fecharVgvPop();   // 2º clique no mesmo ícone fecha
+    abrirVgvPop(btn, true);                                        // clique (inclusive toque no celular) fixa o quadro
+  });
+}
 function sincronizarVendaLocal(v) { const i = vendasFunil.findIndex((x) => x.id === v.id); if (i >= 0) vendasFunil[i] = { ...vendasFunil[i], ...v }; repintarPipe(); }
 
 let mostrarFuturos = false;   // meses à frente do corrente começam ocultos (botão revela)
@@ -335,9 +454,10 @@ async function renderFunil() {
   $('#cards').innerHTML = '';
   const q = new URLSearchParams({ ano: state.ano, segmento: state.segmento, ...Object.fromEntries(Object.entries(filtros).filter(([, v]) => v)) });
   const [vendas, fatMes] = await Promise.all([api('api/vendas?' + q), api('api/faturamento-mes?ano=' + state.ano)]);
-  // "futuro" = mês depois do mês corrente (no ano em curso) ou qualquer mês de um ano futuro
+  // "futuro" = mês depois do mês corrente, no ano em curso. Num ano à frente (ex.: 2027 visto em 2026)
+  // o ano inteiro seria "futuro" e a tabela nasceria vazia — então lá todos os meses aparecem abertos.
   const _now = new Date(), nowY = _now.getFullYear(), nowM = _now.getMonth() + 1;
-  const ehFuturo = (mes) => state.ano > nowY || (state.ano === nowY && mes > nowM);
+  const ehFuturo = (mes) => state.ano === nowY && mes > nowM;
   const futVendas = vendas.filter((v) => ehFuturo(v.mes));
   const futQtd = futVendas.length, futMeses = new Set(futVendas.map((v) => v.mes)).size;
   const futMesesList = [...new Set(futVendas.map((v) => v.mes))].sort((a, b) => a - b);
@@ -401,11 +521,11 @@ async function renderFunil() {
     if (v.mes !== mesAtivo) {
       mesAtivo = v.mes;
       const doMes = vendas.filter((x) => x.mes === mesAtivo);
-      const vgvMes = doMes.reduce((a, x) => a + x.vgv, 0);
+      const vgvMes = vgvMesResumo(mesAtivo).amarelo;   // assinadas + bolas vermelhas (mesma regra do Pipeline) — ver classificarMes()
       const fatAssMes = doMes.filter((x) => x.status === 'ASSINADA').reduce((a, x) => a + (x.faturamento || 0), 0);
       const fatCons = fatConsolMes[mesAtivo] || 0;   // consolidado: todos os segmentos + marginal
       rows += `<tr class="mesrow${fut}" data-mes="${mesAtivo}"><td class="l" colspan="6">${MESES[mesAtivo - 1]}</td>
-        <td class="num" data-mestot>${fmtMM(vgvMes)}</td>
+        <td class="num" title="VGV do mês: vendas assinadas + bolas vermelhas (clique no ícone p/ detalhar)"><span data-mestot>${fmtMM(vgvMes)}</span><button type="button" class="vgvinfo" data-mes="${mesAtivo}" aria-label="Detalhar o VGV de ${MESES[mesAtivo - 1]}">i</button></td>
         <td colspan="6"><b style="color:var(--gold)">${fmt(fatCons)}</b>${fatCons && Math.abs(fatCons - fatAssMes) > 0.01 ? ` <span class="hint">(assinado ${fmt(fatAssMes)})</span>` : ''} · ${doMes.length} VENDAS</td></tr>`;
       rows += COLHEAD.replace('class="colhead"', `class="colhead${fut}"`);
     }
@@ -462,6 +582,7 @@ async function renderFunil() {
         : `<div class="empty">Nenhum registro neste filtro. Use <b>${state.segmento === 'locacao' ? '+ Nova locação' : '+ Nova venda'}</b>.</div>`}
     </div>`;
 
+  $$('#view .vgvinfo').forEach(ligarVgvInfo);   // quadro de detalhamento do VGV do mês
   $('#fStatus').onchange = (e) => { filtros.status = e.target.value; renderFunil(); };
   $('#fCorretor').onchange = (e) => { filtros.corretor = e.target.value; renderFunil(); };
   $('#fFilial').onchange = (e) => { filtros.filial = e.target.value; renderFunil(); };
@@ -575,18 +696,12 @@ async function salvarCampo(id, el, tr) {
   try {
     const v = await api(`api/vendas/${id}`, { method: 'PUT', body: JSON.stringify({ [campo]: valor }) });
     const fatv = $('[data-fat] .fatv', tr); if (fatv) fatv.textContent = fmt(v.faturamento);
-    if (campo === 'vgv') { el.value = v.vgv ? fmt(v.vgv) : ''; atualizarSubtotalMes(tr); }
+    if (campo === 'vgv') el.value = v.vgv ? fmt(v.vgv) : '';   // o VGV do mês é repintado em sincronizarVendaLocal()
     if (campo === 'status') { el.className = 'cell-sel st-sel st-' + v.status; }
     if (campo === 'mapa_calor') return renderFunil(); // re-render p/ atualizar o botão de previsão
     sincronizarVendaLocal(v);   // status/VGV/margem mexem no real x potencial do card
     flashRow(tr);
   } catch (e) { alert('Erro ao salvar: ' + e.message); }
-}
-function atualizarSubtotalMes(tr) {
-  const mes = tr.dataset.mes;
-  const soma = $$(`#view tbody tr[data-id][data-mes="${mes}"] [data-field=vgv]`).reduce((a, el) => a + parseMoneyStr(el.value), 0);
-  const cell = $(`#view tbody tr.mesrow[data-mes="${mes}"] [data-mestot]`);
-  if (cell) cell.textContent = fmtMM(soma);
 }
 function flashRow(tr) { tr.classList.add('row-saved'); setTimeout(() => tr.classList.remove('row-saved'), 700); }
 
@@ -946,10 +1061,9 @@ async function modalVenda(v = null) {
     state.meta = await api('api/meta?' + sq()); // anos podem ter mudado
     if (body.ano !== state.ano) { // cadastrou em outro ano -> vai pra lá pra você ver
       state.ano = body.ano;
-      const selAno = $('#anoSel');
-      if (![...selAno.options].some((o) => +o.value === body.ano)) selAno.add(new Option(body.ano, body.ano));
-      selAno.value = body.ano;
+      sessionStorage.setItem(ANO_KEY, String(body.ano));
     }
+    pintarChaveAno();   // um ano novo (fora de 2026/2027) vira botão na chave
     render();
   };
 }

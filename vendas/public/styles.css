@@ -72,7 +72,10 @@ body.loc h1 span#anoTitulo{color:#34d399}
 .viewmodes button{border:none;border-radius:0;border-right:1px solid var(--line);padding:8px 14px}
 .viewmodes button:last-child{border-right:none}
 .viewmodes button.active{background:var(--struct);color:#fff}
-#anoSel{width:auto;padding:7px 10px}
+/* chave de ano (2026 | 2027): mesmo visual dourado da chave Vendas/Locações */
+.anosw{margin-right:0}
+.anosw button{padding:8px 13px;letter-spacing:.3px}
+.anosw button.active{color:#1a1300}
 
 .grid{padding:18px 22px;display:flex;flex-direction:column;gap:20px}
 
@@ -192,6 +195,34 @@ th:first-child,td:first-child,th.l,td.l{text-align:left}
 th{color:var(--ink-dim);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.4px;position:sticky;top:0;background:var(--panel)}
 tbody tr:hover td{background:#0c1430}
 .mesrow td{background:#0c1430;font-weight:800;color:var(--gold);text-transform:capitalize;border-top:2px solid var(--struct)}
+/* VGV do mês (assinadas + bolas vermelhas) + ícone que abre o detalhamento */
+.mesrow td.num{white-space:nowrap}
+.vgvinfo{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;margin-left:6px;padding:0;
+  border:1px solid var(--gold);border-radius:50%;background:transparent;color:var(--gold);font-size:10px;font-weight:700;
+  line-height:1;vertical-align:middle;cursor:help;font-family:Georgia,"Times New Roman",serif;font-style:italic;text-transform:none}
+.vgvinfo:hover,.vgvinfo.open{background:var(--gold);color:#1a1300;border-color:var(--gold)}
+/* quadro flutuante: position:fixed + body => nunca fica cortado pelo overflow da tabela */
+.vgvpop{position:fixed;z-index:80;min-width:260px;max-width:min(380px,94vw);padding:10px 12px;border:1px solid var(--gold);border-radius:10px;
+  background:#0e1426;box-shadow:0 10px 30px rgba(0,0,0,.55);font-size:12.5px;color:var(--ink);text-transform:none}
+.vgvpop.hidden{display:none}
+.vgvpop .vp-tt{font-size:11px;letter-spacing:.5px;text-transform:uppercase;color:var(--gold);font-weight:700;margin-bottom:6px}
+.vgvpop .vp-row{display:flex;align-items:center;gap:8px;line-height:1.75}
+.vgvpop .vp-row .vp-l{flex:1;color:var(--ink-dim);white-space:nowrap}
+.vgvpop .vp-row .vp-q{color:var(--ink-dim);font-size:11px;min-width:26px;text-align:right}
+.vgvpop .vp-row b{font-weight:700;min-width:120px;text-align:right}
+.vgvpop .vp-row.ass b,.vgvpop .vp-row.ass .vp-l{color:var(--pos)}
+.vgvpop .vp-row.red b,.vgvpop .vp-row.red .vp-l{color:var(--neg)}
+.vgvpop .vp-row.blue b,.vgvpop .vp-row.blue .vp-l{color:#3b82f6}
+.vgvpop .vp-row.sem b{color:var(--ink)}
+.vgvpop .vp-sep{border-top:1px solid var(--line);margin:5px 0 4px}
+.vgvpop .vp-row.amar b,.vgvpop .vp-row.amar .vp-l{color:var(--gold);font-weight:800}
+.vgvpop .vp-row.tot b{font-weight:800;color:#fff}
+.vgvpop .vp-dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block;border:1px solid var(--ink-dim)}
+.vgvpop .ass .vp-dot{background:var(--pos);border-color:var(--pos)}
+.vgvpop .red .vp-dot{background:var(--neg);border-color:var(--neg)}
+.vgvpop .blue .vp-dot{background:#3b82f6;border-color:#3b82f6}
+.vgvpop .vp-hint{margin-top:6px;font-size:10.5px;color:var(--ink-dim);line-height:1.35}
+.vgvpop .vp-hint b{color:var(--gold);font-weight:600}
 tr.colhead td{background:#0b1124;color:var(--ink-dim);font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.4px;padding:5px 7px;border-bottom:1px solid var(--line)}
 .cli{font-weight:600;color:#fff}
 .prod{font-size:11px;color:var(--ink-dim)}
